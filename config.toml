@@ -1,0 +1,112 @@
+# 机器相关配置。调阈值不要改这里 —— 阈值在 DB 的 meta 表（02-schema.md）。
+# 相对路径一律相对 main/ 根目录解析。
+
+[db]
+path = "data/mem.db"
+
+# 语料根。v1 只挂 memory 目录（01-architecture.md §7）。
+# 加一个 [[corpus]] 段并把 enabled 改成 true，即可并入新语料，代码不动。
+[[corpus]]
+label = "memory"
+path = 'C:\Users\Moebius\.claude\projects\C--Users-Moebius\memory'
+priority = 10
+enabled = true
+
+# 排水（drain）的落点（用户 2026-09-16 指定，替代被封存的 repo）。
+# 定位是**资料层**，不是人格层：memory/ 保持小而精，这里可以膨胀。
+# priority 20 —— 同分时 memory 先出，notes 是补充不是主角。
+[[corpus]]
+label = "notes"
+path = 'D:\ClaudecodeMem\notes'
+priority = 20
+enabled = true
+
+# ⛔ **已封存**（用户 2026-09-16 裁定）——保持 enabled=false，别打开。
+#
+# 里面几乎没有任何外挂记忆文件（只有 .obsidian 和一个 7z），但**全是脏 token**。
+# 打开它 = 每轮注入都可能指向那片脏东西，直接伤注意力与输出质量
+# —— 正是这套系统要消灭的东西。
+#
+# 排水（drain）的落点**已另指定**（见上面的 notes 语料），不复用这里。
+[[corpus]]
+label = "repo"
+path = 'D:\ClaudecodeMem\Claudecode的仓库'
+priority = 90
+enabled = false
+
+[embed]
+endpoint = "http://127.0.0.1:8765"
+model = "Qwen3-Embedding-0.6B"
+dim = 1024
+# 交互路径（hook）要短，卡住就放弃；批量索要长，别把整批打死。
+timeout_s = 2.0
+batch_timeout_s = 30.0
+batch = 16
+
+[llama]
+endpoint = "http://127.0.0.1:8080"
+
+[capture]
+# jsonl 会话记录的根。默认 ~/.claude/projects（写死在这里只是方便换机器）。
+# projects_root = 'C:\Users\Moibius\.claude\projects'
+# 子 agent 的轮次默认不收 —— 它们不是"我和用户的对话"。
+include_sidechain = false
+# 单条超过这个字数只留头尾各 2 KB（04 §3）。实测最长单行 127 万字符。
+max_text_chars = 8000
+
+[screen]
+# 攒够多少轮才送模型提炼一次（参考 livingmemory 的 summary_trigger_rounds 默认 10）。
+batch_turns = 12
+# 一批最多送多少字符进 prompt。原文不预摘要（参考实现的教训：硬截断丢语义连贯性），
+# 但总得有个止损点，超了就砍到最近的部分。
+#
+# 实测（2026-09-15）：分批的**瓶颈是 batch_turns 不是这个** —— 12 轮/批时，
+# 平均 2947 字、最大 11442 字。上限必须配着 llama-server 的 -c 走：
+# 中文约 1 token/字，-c 4096 时最大批会撑爆上下文（所以服务改成了 -c 8192）。
+# 6000 字 ≈ 6000 token + prompt/输出 ≈ 7000，落在 8192 里有余量。
+# **改这里之前先看服务的 -c**（08 §12）。
+batch_max_chars = 6000
+# 单批失败重试上限；超过就放弃并推进水位线，避免永远卡在同一批上。
+max_retries = 3
+
+# 跨批去重（08 §17 起，§19 改判）。
+#
+# **判据默认走向量**（2026-09-15 实测改的）：
+#   12 个标注样本上，真重复的余弦最低 0.700、无关的最高 0.662 —— 分得开；
+#   而两条 2-gram 信号**分不开**，其中 topic 重叠甚至是**反的**
+#   （误判 0.800 > 真重复 0.167，它量的是"通用后缀有多像"）。
+#
+# **可撤回**：把 dedup_method 改回 "ngram" 再跑 src/rededup.py 就还原了 ——
+# rededup 从零重建，不留旧痕迹。想先看差别再决定，用 `memctl dedup-diff`。
+#
+# 下面两个 2-gram 阈值**只在降级时用**（嵌入服务不可用，或卡没有向量）。
+# 它们本身没被验证过能分开两类 —— 留着是因为"有比没有好"，不是因为它们对。
+dedup_method = "vector"
+dedup_vector_threshold = 0.68
+dedup_topic_threshold = 0.30
+dedup_full_threshold = 0.10
+
+[retrieval]
+# 策略顺序。三路都跑，用 RRF 融合（不再"触发词命中即短路"——只有一路就没法融合）。
+order = ["trigger", "ngram", "vector"]
+rrf_k = 60
+# RRF 的路权重。实测触发词精度远高于向量，所以让向量永远压不过触发词命中。
+weight_trigger = 1.0
+weight_ngram = 0.8
+weight_vector = 0.6
+ngram_n = 2
+ngram_threshold = 0.5
+fts_gram = 3
+fts_max_grams = 40
+fts_limit = 20
+vector_topk = 10
+vector_threshold = 0.55
+# 稠密向量不可用时用 TF-IDF 顶替（查询 0.3ms，零依赖）。阈值只能精度优先：
+# 实测这份语料上目标分最低 0.000（同义改写它够不着）、噪声最高 0.066，
+# 取 0.09 得到「6/10 首位命中，0/6 误召回」。调低到 0.06 就会开始误召回。
+tfidf_fallback = true
+tfidf_threshold = 0.09
+
+[corpus_options]
+# MEMORY.md 是路由文件、本来就常驻上下文，再注入一条指针是纯浪费。
+skip_names = ["README.md", "MEMORY.md"]
