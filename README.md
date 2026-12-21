@@ -1,6 +1,6 @@
 # Pi-RecallHook
 
-`Pi-RecallHook` 是 [Claudecode-RecallHook](https://github.com/Moebius1453/Claudecode-RecallHook) 的 Pi 适配版本仓库（本机原版位于 `D:\ClaudecodeMem\main`）。
+`Pi-RecallHook` 是 [Claudecode-RecallHook](https://github.com/Moebius1453/Claudecode-RecallHook) 的 Pi 适配版本仓库。
 
 本项目在保留原版 SQLite 记忆检索核心（多路召回、RRF 融合、注入防抖与日志）的基础上，面向 Pi（`@earendil-works/pi-coding-agent`）进行扩展与采集层适配，实现与 Claude Code 共用同一套长期记忆体系。
 
