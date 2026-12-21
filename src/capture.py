@@ -27,13 +27,21 @@ def discover(projects_root: Path) -> list[Path]:
 
 
 def run(
-    connection, config: dict, *, projects_root: Path, limit: int = 0, dry_run: bool = False, log
+    connection,
+    config: dict,
+    *,
+    projects_root: Path,
+    pi_sessions_root: Path | None = None,
+    limit: int = 0,
+    dry_run: bool = False,
+    log,
 ) -> dict:
     capture_cfg = config.get("capture", {})
     include_sidechain = bool(capture_cfg.get("include_sidechain", False))
     max_text_chars = int(capture_cfg.get("max_text_chars", transcript.DEFAULT_MAX_TEXT_CHARS))
 
     files = discover(projects_root)
+    pi_files = discover(pi_sessions_root) if pi_sessions_root else []
     stats = {
         "files": 0,
         "files_skipped": 0,
@@ -46,6 +54,7 @@ def run(
     }
     if limit:
         files = files[:limit]
+        pi_files = pi_files[:limit]
 
     for path in files:
         offset = store.capture_offset(connection, str(path))
@@ -98,6 +107,52 @@ def run(
             f"（去重 {scan_stats.turns - fresh}）｜{consumed - offset} 字节"
         )
 
+    # ── 2. Pi 树形会话记录（~/.pi/agent/sessions/**/*.jsonl）──────────────────
+    for path in pi_files:
+        offset = store.capture_offset(connection, str(path))
+        size = path.stat().st_size
+        if size == offset:
+            stats["files_skipped"] += 1
+            continue
+
+        turns, consumed, scan_stats = transcript.scan_pi(
+            path, max_text_chars=max_text_chars
+        )
+        stats["files"] += 1
+        stats["lines"] += scan_stats.lines
+        stats["bad_json"] += scan_stats.bad_json
+
+        if dry_run:
+            stats["turns_new"] += scan_stats.turns
+            continue
+
+        fresh = 0
+        for turn in turns:
+            turn_id = store.insert_turn(
+                connection,
+                session_id=turn.session_id,
+                source_path=str(path),
+                role=turn.role,
+                ts=turn.ts,
+                uuid=turn.uuid,
+                text=turn.text,
+                text_hash=turn.text_hash,
+            )
+            if turn_id is None:
+                stats["turns_dup"] += 1
+            else:
+                fresh += 1
+        store.set_capture_offset(connection, str(path), consumed)
+        connection.commit()
+
+        stats["turns_new"] += fresh
+        stats["turns_dropped"] += scan_stats.turns - fresh
+        stats["bytes"] += max(0, consumed - offset)
+        log(
+            f"  [pi] {path.name[:16]} +{fresh} 轮"
+            f"（去重 {scan_stats.turns - fresh}）｜{size} 字节"
+        )
+
     return stats
 
 
@@ -107,6 +162,12 @@ def main() -> None:
     parser.add_argument("--db", type=Path, default=None)
     parser.add_argument(
         "--projects-root", type=Path, default=None, help=f"默认 {DEFAULT_PROJECTS_ROOT}"
+    )
+    parser.add_argument(
+        "--pi-sessions-root",
+        type=Path,
+        default=None,
+        help="Pi 会话目录（默认 ~/.pi/agent/sessions）",
     )
     parser.add_argument("--limit", type=int, default=0, help="最多处理几个文件")
     parser.add_argument("--dry-run", action="store_true", help="只统计，不写库")
@@ -131,11 +192,18 @@ def main() -> None:
         configured = config.get("capture", {}).get("projects_root")
         projects_root = Path(configured) if configured else DEFAULT_PROJECTS_ROOT
 
+    # ── Pi 会话记录解析 ──────────────────────────────────────────────────────
+    pi_root = args.pi_sessions_root
+    if pi_root is None:
+        configured_pi = config.get("capture", {}).get("pi_sessions_root")
+        pi_root = Path(configured_pi) if configured_pi else (Path.home() / ".pi" / "agent" / "sessions")
+
     try:
         stats = run(
             connection,
             config,
             projects_root=projects_root,
+            pi_sessions_root=pi_root,
             limit=args.limit,
             dry_run=args.dry_run,
             log=log,

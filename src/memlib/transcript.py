@@ -236,3 +236,80 @@ def scan(
         turns.extend(found)
     stats.turns = len(turns)
     return turns, consumed, stats
+
+
+def scan_pi(
+    path: Path,
+    *,
+    max_text_chars: int = DEFAULT_MAX_TEXT_CHARS,
+) -> tuple[list[Turn], int, ScanStats]:
+    """解析 Pi 树形会话 jsonl（id/parentId 分支结构）。
+
+    只取当前活跃主干（从最后一个带 id 的节点沿 parentId 回溯至根节点），
+    忽略被 /tree 切掉的废弃分支；靠 turns.text_hash UNIQUE 去重，增量追加安全。
+    """
+    records, consumed = read_from(path, 0)
+    stats = ScanStats(lines=len(records))
+    session_id = ""
+    nodes: dict[str, dict] = {}
+    last_node_id: str | None = None
+
+    for obj in records:
+        if obj.get("_bad_json"):
+            stats.bad_json += 1
+            continue
+        stats.parsed += 1
+        if obj.get("type") == "session" and not session_id:
+            session_id = str(obj.get("id") or "")
+        nid = obj.get("id")
+        if isinstance(nid, str) and nid:
+            nodes[nid] = obj
+            last_node_id = nid
+
+    # 沿 parentId 从末尾节点回溯主干
+    branch: list[dict] = []
+    seen_ids: set[str] = set()
+    cur = last_node_id
+    while cur and cur not in seen_ids and cur in nodes:
+        seen_ids.add(cur)
+        node = nodes[cur]
+        branch.append(node)
+        cur = node.get("parentId")
+    branch.reverse()
+
+    from .render import strip_block
+
+    turns: list[Turn] = []
+    for obj in branch:
+        if obj.get("type") != "message":
+            stats.skipped_type += 1
+            continue
+        msg = obj.get("message") or {}
+        role = msg.get("role")
+        if role not in TURN_TYPES:
+            stats.skipped_type += 1
+            continue
+
+        text = blocks_to_text(msg.get("content"))
+        if text is None or is_noise(text):
+            stats.skipped_noise += 1
+            continue
+
+        text, _ = truncate(text, max_text_chars)
+        text = strip_block(text)
+        if not text.strip():
+            stats.skipped_noise += 1
+            continue
+
+        turns.append(
+            Turn(
+                session_id=session_id,
+                role=role,
+                text=text,
+                ts=str(obj.get("timestamp") or ""),
+                uuid=str(obj.get("id") or ""),
+                source_path=str(path),
+            )
+        )
+    stats.turns = len(turns)
+    return turns, consumed, stats
