@@ -11,8 +11,115 @@ const CONFIG_PATH = path.join(RECALL_DIR, "config.toml");
 const DB_PATH = path.join(MEM_MAIN_DIR, "data", "mem.db");
 const MEMORY_MD_PATH = "C:\\Users\\Moebius\\.claude\\projects\\C--Users-Moebius\\memory\\MEMORY.md";
 const LOG_PATH = path.join(RECALL_DIR, "_pi_hook.log");
+const HEALTH_URL = "http://127.0.0.1:8765/health";
+const SERVICES_STATE_PATH = path.join(MEM_MAIN_DIR, "data", "services.json");
+const PI_HOOK_EVENTS_PATH = path.join(RECALL_DIR, "logs", "hook_events.jsonl");
 const PYTHON_EXE = "python";
 const HARD_TIMEOUT_MS = 3500;
+
+async function checkEmbedHealth(
+	timeoutMs = 1500,
+): Promise<{ ok: boolean; latencyMs: number; detail: string }> {
+	const startedAt = Date.now();
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const res = await fetch(HEALTH_URL, { signal: controller.signal });
+		const latencyMs = Date.now() - startedAt;
+		return { ok: res.ok, latencyMs, detail: `HTTP ${res.status}` };
+	} catch (err) {
+		const latencyMs = Date.now() - startedAt;
+		const msg = err instanceof Error ? err.message : String(err);
+		return { ok: false, latencyMs, detail: msg };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function readRecordedEmbedPid(): string {
+	try {
+		if (!fs.existsSync(SERVICES_STATE_PATH)) return "无";
+		const data = JSON.parse(fs.readFileSync(SERVICES_STATE_PATH, "utf-8"));
+		return data?.embed ? String(data.embed) : "无";
+	} catch {
+		return "读取失败";
+	}
+}
+
+function summarizeRecentHookEvents(limit = 20): string {
+	try {
+		if (!fs.existsSync(PI_HOOK_EVENTS_PATH)) return "无 Pi hook 事件日志";
+		const lines = fs
+			.readFileSync(PI_HOOK_EVENTS_PATH, "utf-8")
+			.split(/\r?\n/)
+			.filter((l) => l.trim());
+		const slice = lines.slice(-limit);
+		if (slice.length === 0) return "Pi hook 事件日志为空";
+		let emitted = 0;
+		let vector = 0;
+		let tfidf = 0;
+		let latencySum = 0;
+		let latencyCount = 0;
+		let lastTs = "";
+		for (const line of slice) {
+			const row = JSON.parse(line);
+			if (row.outcome === "emitted") emitted += 1;
+			const pathUsed = String(row.path_used ?? "");
+			if (pathUsed.includes("vector")) vector += 1;
+			if (pathUsed.includes("tfidf")) tfidf += 1;
+			if (typeof row.latency_ms === "number") {
+				latencySum += row.latency_ms;
+				latencyCount += 1;
+			}
+			if (typeof row.ts === "string") lastTs = row.ts;
+		}
+		const avgMs = latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0;
+		return `最近 ${slice.length} 次: 注入 ${emitted} | vector ${vector} | tfidf ${tfidf} | avg ${avgMs}ms | 最新 ${lastTs}`;
+	} catch (err) {
+		return `日志读取失败: ${err instanceof Error ? err.message : String(err)}`;
+	}
+}
+
+function startEmbedService(timeoutMs = 30000): Promise<{ ok: boolean; output: string }> {
+	return new Promise((resolve) => {
+		const servicesScript = path.join(MEM_MAIN_DIR, "src", "services.py");
+		if (!fs.existsSync(servicesScript)) {
+			resolve({ ok: false, output: `找不到 ${servicesScript}` });
+			return;
+		}
+		let out = "";
+		let settled = false;
+		const child = spawn(PYTHON_EXE, [servicesScript, "start", "--only", "embed", "--wait", "20"], {
+			cwd: MEM_MAIN_DIR,
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsHide: true,
+		});
+		const done = (ok: boolean, output: string) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			resolve({ ok, output: output.trim() });
+		};
+		const timer = setTimeout(() => {
+			try {
+				child.kill();
+			} catch {
+				// 忽略进程终止错误
+			}
+			done(false, out || "启动超时");
+		}, timeoutMs);
+		child.stdout.setEncoding("utf-8");
+		child.stdout.on("data", (c: string) => {
+			out += c;
+		});
+		child.stderr.setEncoding("utf-8");
+		child.stderr.on("data", (c: string) => {
+			out += c;
+		});
+		child.on("error", (err) => done(false, err.message));
+		child.on("close", (code) => done(code === 0, out || `exit=${code ?? "unknown"}`));
+	});
+}
 
 function appendLog(event: string, status: string, elapsedMs: number, detail = ""): void {
 	const ts = new Date().toISOString().replace("T", " ").slice(0, 19);
@@ -110,15 +217,13 @@ const recallMemoryTool = defineTool({
 		query: Type.String({ description: "Topic, project name, or keywords to search in memory" }),
 	}),
 	async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-		const res = await runHookInject(
-			{ prompt: params.query, cwd: ctx.cwd },
-			["--no-log"],
-			5000,
-		);
+		const res = await runHookInject({ prompt: params.query, cwd: ctx.cwd }, ["--no-log"], 5000);
 		appendLog("recall_memory", res.status, res.elapsedMs);
 		if (!res.context) {
 			return {
-				content: [{ type: "text", text: `No matching memory pointers found (status=${res.status}).` }],
+				content: [
+					{ type: "text", text: `No matching memory pointers found (status=${res.status}).` },
+				],
 				details: { status: res.status, elapsedMs: res.elapsedMs },
 			};
 		}
@@ -131,6 +236,44 @@ const recallMemoryTool = defineTool({
 
 export default function (pi: ExtensionAPI) {
 	pi.registerTool(recallMemoryTool);
+
+	pi.registerCommand("embed", {
+		description: "查看或拉起本地 8765 嵌入服务 (/embed [status|start])",
+		handler: async (args, ctx) => {
+			const action = String(args || "status")
+				.trim()
+				.toLowerCase();
+			if (action === "start") {
+				const before = await checkEmbedHealth();
+				if (before.ok) {
+					ctx.ui.notify(
+						`embed 8765 已在线 (${before.latencyMs}ms, PID=${readRecordedEmbedPid()})`,
+						"info",
+					);
+					return;
+				}
+				const started = await startEmbedService();
+				const after = await checkEmbedHealth();
+				if (after.ok) {
+					ctx.ui.notify(
+						`embed 8765 已启动并就绪 (${after.latencyMs}ms, PID=${readRecordedEmbedPid()})`,
+						"info",
+					);
+				} else {
+					ctx.ui.notify(`embed 8765 启动后仍未就绪: ${after.detail}\n${started.output}`, "warning");
+				}
+				return;
+			}
+
+			const health = await checkEmbedHealth();
+			const pid = readRecordedEmbedPid();
+			const recent = summarizeRecentHookEvents(20);
+			const statusLine = health.ok
+				? `embed 8765: 在线 (${health.latencyMs}ms, ${health.detail}, 记录PID=${pid})`
+				: `embed 8765: 离线 (${health.latencyMs}ms, ${health.detail}, 记录PID=${pid}) — 用 /embed start 拉起`;
+			ctx.ui.notify(`${statusLine}\n${recent}`, health.ok ? "info" : "warning");
+		},
+	});
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		// 1. 通过 systemPromptOptions.sections 注入共享 MEMORY.md（仅行为规矩与 always 档，截断近期项目清单以保持轻量）

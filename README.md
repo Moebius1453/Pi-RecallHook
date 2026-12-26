@@ -44,7 +44,11 @@ python "D:\Tookit\Project\Pi-RecallHook\src\capture.py" --config "D:\Tookit\Proj
 
 ## 目录说明
 
-- `extensions/recall-hook.ts`：Pi Extension 入口
+- `extensions/recall-hook.ts`：Pi Extension 入口（含 `/embed [status|start]` 状态检查与拉起命令）
 - `src/`：记忆检索、注入、采集与管理核心（含 `hook_inject.py`、`capture.py`、`memlib/transcript.py`）
 - `scripts/`、`tests/`、`docs/`：辅助脚本、测试与设计文档
 - `config.toml`、`requirements.txt`：配置文件与 Python 依赖（运行期目录 `data/`、`models/`、`logs/` 与 `_pi_hook.log` 不纳入版本控制）
+
+## 许可证
+
+本项目继承上游 [Claudecode-RecallHook](https://github.com/Moebius1453/Claudecode-RecallHook)，基于 Apache License 2.0 协议开源，详见 [LICENSE](LICENSE)。第三方模型与运行时遵循各自许可证。
